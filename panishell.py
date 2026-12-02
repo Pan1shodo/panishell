@@ -14,6 +14,9 @@ STATE_FILE = Path("~/.local/share/panishell/state.json").expanduser()
 CONFIG_FILE = Path("~/.config/panishell/config.json").expanduser()
 COVERS = STATE_FILE.parent / "covers"
 COVER_NAME = re.compile(r"[0-9a-f]{40}\.(jpe?g|png|webp|gif|avif)")
+DIST = Path(__file__).parent / "dist"  # the React UI, built by `npm run build`
+ASSET_NAME = re.compile(r"[\w.-]+\.(js|css)")
+ASSET_TYPES = {"js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 IMG_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif", "avif": "image/avif"}
 SUB_EXT = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 PORT = 8765
@@ -37,7 +40,8 @@ def config():
 def save_config(updates):
     cfg = config() | updates
     CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.touch(mode=0o600, exist_ok=True)  # holds the OpenSubtitles password
+    CONFIG_FILE.touch(exist_ok=True)
+    CONFIG_FILE.chmod(0o600)  # holds the OpenSubtitles key/password, even if the file was created by hand
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
 
 
@@ -290,8 +294,8 @@ os_token = None
 def os_config():
     cfg = config()
     if not cfg.get("opensubtitles_api_key"):
-        raise ValueError(f"Add your OpenSubtitles API key to {CONFIG_FILE} "
-                         "(free: opensubtitles.com → profile → API consumers)")
+        raise ValueError("Add your OpenSubtitles API key in Options (⚙ → Subtitles). "
+                         "Free: opensubtitles.com → profile → API consumers")
     return cfg
 
 
@@ -435,13 +439,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/":
-            self.send((Path(__file__).parent / "index.html").read_text(), "text/html; charset=utf-8")
+            index = DIST / "index.html"
+            self.send(index.read_text() if index.exists() else "Run <code>npm install && npm run build</code> first.",
+                      "text/html; charset=utf-8")
+        elif self.path.startswith("/assets/") and ASSET_NAME.fullmatch(name := self.path[8:]) and (DIST / "assets" / name).exists():
+            self.send_response(200)  # name has a content hash: cache forever
+            body = (DIST / "assets" / name).read_bytes()
+            self.send_header("Content-Type", ASSET_TYPES[name.rsplit(".", 1)[1]])
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=31536000, immutable")
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/api/library":
             self.send(json.dumps(library_json()))
         elif self.path == "/api/config":
             cfg = config()
             self.send(json.dumps({"folders": [str(p) for p in ROOTS], "subcategories": bool(cfg.get("subcategories")),
-                                  "subcats": subcats(cfg)}))
+                                  "subcats": subcats(cfg),
+                                  # secrets never leave the server: the page only learns whether they're set
+                                  "subtitles": {"has_key": bool(cfg.get("opensubtitles_api_key")),
+                                                "has_password": bool(cfg.get("password")),
+                                                "username": cfg.get("username", ""), "language": cfg.get("language", "en")}}))
         elif self.path.startswith("/covers/") and COVER_NAME.fullmatch(name := self.path[8:]) and (COVERS / name).exists():
             body = (COVERS / name).read_bytes()
             self.send_response(200)
@@ -464,6 +482,18 @@ class Handler(BaseHTTPRequestHandler):
                 folders.append(str(p))
         if not folders:
             return self.send(json.dumps({"error": "Add at least one folder"}), code=400)
+        updates = {}
+        if (st := data.get("subtitles")) is not None:  # api_key/password: None = keep, "" = remove, text = set
+            lang = str(st.get("language") or "en").strip().lower()
+            if not re.fullmatch(r"[a-z]{2,3}(-[a-z]{2})?", lang):
+                return self.send(json.dumps({"error": f"Subtitle language should be a code like en, ja or pt-br, not {lang!r}"}), code=400)
+            updates |= {"language": lang, "username": str(st.get("username") or "").strip()}
+            if st.get("api_key") is not None:
+                updates["opensubtitles_api_key"] = str(st["api_key"]).strip()
+            if st.get("password") is not None:
+                updates["password"] = str(st["password"])
+            global os_token
+            os_token = None  # credentials may have changed: log in again next download
         cats, renames = [], {}
         for c in data.get("subcats", []):
             name, img = str(c.get("name") or "").strip()[:60], c.get("image")
@@ -483,7 +513,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     del state["subcat"][k]
             save()
-        save_config({"folders": folders, "subcategories": bool(data.get("subcategories")), "subcats": cats})
+        save_config(updates | {"folders": folders, "subcategories": bool(data.get("subcategories")), "subcats": cats})
         ROOTS = load_roots()
         library = scan()
         wake.set()  # match new titles now
@@ -495,6 +525,11 @@ class Handler(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/api/config":
             return self.set_config(data)
+        if self.path == "/api/rescan":  # refresh button / F5: pick up new files now, not on the next 60 s pass
+            global library
+            library = scan()
+            wake.set()  # worker matches new titles + probes new files
+            return self.send("{}")
         if self.path == "/api/pickimage":
             r = subprocess.run(["kdialog", "--getopenfilename", str(Path.home()), "Images (*.jpg *.jpeg *.png *.webp *.gif *.avif)",
                                 "--title", "Cover image"], capture_output=True, text=True)
